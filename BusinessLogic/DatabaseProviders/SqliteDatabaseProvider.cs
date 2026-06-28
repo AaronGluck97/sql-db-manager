@@ -1,10 +1,14 @@
 using Microsoft.Data.Sqlite;
 using System.Data;
+using SqlDbManager.BusinessLogic.Models;
+using SqlDbManager.BusinessLogic.Services;
 
 namespace SqlDbManager.BusinessLogic.DatabaseProviders;
 
 public sealed class SqliteDatabaseProvider : IDatabaseProvider
 {
+    public const string MainDatabaseName = "main";
+
     private readonly string _databasePath;
 
     public SqliteDatabaseProvider(string databasePath)
@@ -13,8 +17,10 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
     }
 
     public string Name => "SQLite";
+    public DatabaseEngineType EngineType => DatabaseEngineType.SQLite;
     public string DatabaseDescription => _databasePath;
     public string DefaultSql => "select * from People;";
+    public string DatabasePath => _databasePath;
 
     private string ConnectionString => new SqliteConnectionStringBuilder
     {
@@ -42,14 +48,32 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         command.ExecuteNonQuery();
     }
 
-    public IReadOnlyList<string> ListTables()
+    public IReadOnlyList<DatabaseInfo> ListDatabases()
+    {
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText = "pragma database_list;";
+
+        var databases = new List<DatabaseInfo>();
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            var name = reader.GetString(1);
+            var filePath = reader.IsDBNull(2) ? string.Empty : reader.GetString(2);
+            databases.Add(new DatabaseInfo(name, string.IsNullOrWhiteSpace(filePath) ? "In-memory database" : filePath));
+        }
+
+        return databases;
+    }
+
+    public IReadOnlyList<string> ListTables(string databaseName)
     {
         using var connection = OpenConnection();
         using var command = connection.CreateCommand();
         command.CommandText =
-            """
+            $"""
             select name
-            from sqlite_master
+            from {QuoteIdentifier(databaseName)}.sqlite_master
             where type = 'table'
               and name not like 'sqlite_%'
             order by name;
@@ -65,11 +89,11 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         return tables;
     }
 
-    public DataTable LoadTableForEditing(string tableName)
+    public DataTable LoadTableForEditing(string databaseName, string tableName)
     {
         using var connection = OpenConnection();
         using var command = connection.CreateCommand();
-        command.CommandText = $"select rowid as __rowid, * from {QuoteIdentifier(tableName)};";
+        command.CommandText = $"select rowid as __rowid, * from {QuoteIdentifier(databaseName)}.{QuoteIdentifier(tableName)};";
 
         using var reader = command.ExecuteReader();
         var table = new DataTable(tableName);
@@ -103,7 +127,32 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         return command.ExecuteNonQuery();
     }
 
-    public void SaveChanges(string tableName, DataTable changes)
+    public Task<int> ExecuteScriptAsync(string sql, IProgress<ScriptProgress>? progress, CancellationToken cancellationToken)
+    {
+        return Task.Run(() =>
+        {
+            var statements = SqlStatementSplitter.Split(sql);
+            using var connection = OpenConnection();
+            using var transaction = connection.BeginTransaction();
+            var affectedRows = 0;
+
+            for (var i = 0; i < statements.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = statements[i];
+                affectedRows += command.ExecuteNonQuery();
+                progress?.Report(new ScriptProgress(i + 1, statements.Count, statements[i]));
+            }
+
+            transaction.Commit();
+            return affectedRows;
+        }, cancellationToken);
+    }
+
+    public void SaveChanges(string databaseName, string tableName, DataTable changes)
     {
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
@@ -112,18 +161,18 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         {
             if (row.RowState == DataRowState.Modified)
             {
-                UpdateRow(connection, transaction, tableName, row);
+                UpdateRow(connection, transaction, databaseName, tableName, row);
             }
             else if (row.RowState == DataRowState.Deleted)
             {
-                DeleteRow(connection, transaction, tableName, row);
+                DeleteRow(connection, transaction, databaseName, tableName, row);
             }
         }
 
         transaction.Commit();
     }
 
-    public void ImportRows(string tableName, IReadOnlyList<string> headers, IReadOnlyList<IReadOnlyList<string>> rows)
+    public void ImportRows(string databaseName, string tableName, IReadOnlyList<string> headers, IReadOnlyList<IReadOnlyList<string>> rows)
     {
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction();
@@ -131,7 +180,7 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         using (var createCommand = connection.CreateCommand())
         {
             createCommand.Transaction = transaction;
-            createCommand.CommandText = $"create table if not exists {QuoteIdentifier(tableName)} ({string.Join(", ", headers.Select(h => $"{QuoteIdentifier(h)} text"))});";
+            createCommand.CommandText = $"create table if not exists {QuoteIdentifier(databaseName)}.{QuoteIdentifier(tableName)} ({string.Join(", ", headers.Select(h => $"{QuoteIdentifier(h)} text"))});";
             createCommand.ExecuteNonQuery();
         }
 
@@ -140,7 +189,7 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
             using var insertCommand = connection.CreateCommand();
             insertCommand.Transaction = transaction;
             insertCommand.CommandText =
-                $"insert into {QuoteIdentifier(tableName)} ({string.Join(", ", headers.Select(QuoteIdentifier))}) values ({string.Join(", ", headers.Select((_, i) => $"$p{i}"))});";
+                $"insert into {QuoteIdentifier(databaseName)}.{QuoteIdentifier(tableName)} ({string.Join(", ", headers.Select(QuoteIdentifier))}) values ({string.Join(", ", headers.Select((_, i) => $"$p{i}"))});";
 
             for (var i = 0; i < headers.Count; i++)
             {
@@ -174,7 +223,7 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         return connection;
     }
 
-    private void UpdateRow(SqliteConnection connection, SqliteTransaction transaction, string tableName, DataRow row)
+    private void UpdateRow(SqliteConnection connection, SqliteTransaction transaction, string databaseName, string tableName, DataRow row)
     {
         var editableColumns = row.Table.Columns
             .Cast<DataColumn>()
@@ -184,7 +233,7 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText =
-            $"update {QuoteIdentifier(tableName)} set {string.Join(", ", editableColumns.Select(c => $"{QuoteIdentifier(c.ColumnName)} = ${c.ColumnName}"))} where rowid = $rowid;";
+            $"update {QuoteIdentifier(databaseName)}.{QuoteIdentifier(tableName)} set {string.Join(", ", editableColumns.Select(c => $"{QuoteIdentifier(c.ColumnName)} = ${c.ColumnName}"))} where rowid = $rowid;";
 
         command.Parameters.AddWithValue("$rowid", row["__rowid", DataRowVersion.Original]);
         foreach (var column in editableColumns)
@@ -195,11 +244,11 @@ public sealed class SqliteDatabaseProvider : IDatabaseProvider
         command.ExecuteNonQuery();
     }
 
-    private void DeleteRow(SqliteConnection connection, SqliteTransaction transaction, string tableName, DataRow row)
+    private void DeleteRow(SqliteConnection connection, SqliteTransaction transaction, string databaseName, string tableName, DataRow row)
     {
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
-        command.CommandText = $"delete from {QuoteIdentifier(tableName)} where rowid = $rowid;";
+        command.CommandText = $"delete from {QuoteIdentifier(databaseName)}.{QuoteIdentifier(tableName)} where rowid = $rowid;";
         command.Parameters.AddWithValue("$rowid", row["__rowid", DataRowVersion.Original]);
         command.ExecuteNonQuery();
     }
