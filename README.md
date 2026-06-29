@@ -1,4 +1,4 @@
-# SQLite Database Explorer
+# Database Explorer
 
 Barebones C# WinForms desktop app for exploring SQL databases.
 
@@ -6,11 +6,14 @@ The first provider is SQLite. The UI now talks to `IDatabaseProvider`, so later 
 
 ## What is in here
 
-- Browse SQLite tables
-- Run SQL
+- Add existing database connections
+- Create SQLite databases
+- Browse databases with tables nested underneath each branded database type
+- Open `.sql` files into the SQL editor
+- Run SQL with background progress for scripts
 - View results in a data grid
 - Edit and save existing table rows
-- Import CSV into a SQLite table
+- Seed a new SQLite database from a SQLite-compatible `.sql` file or `.csv` file
 - Export the current grid to an Excel-readable `.xls` file
 - Reuse queries from the history list
 
@@ -41,7 +44,21 @@ Database-specific code lives under `BusinessLogic/DatabaseProviders/`.
 
 - `BusinessLogic/DatabaseProviders/IDatabaseProvider.cs` is the small contract the UI depends on.
 - `BusinessLogic/DatabaseProviders/SqliteDatabaseProvider.cs` is the first implementation.
-- `BusinessLogic/Services/` holds CSV parsing, Excel export, and column-name cleanup.
+- `BusinessLogic/Models/DatabaseInfo.cs` describes a database shown in the UI tree.
+- `BusinessLogic/Models/DatabaseEngineType.cs` lists supported and planned database types.
+- `BusinessLogic/Services/` holds CSV parsing, Excel export, SQL loading, and script splitting.
+- `BusinessLogic/Services/SqlFileLoader.cs` loads SQL scripts into the editor.
+- `BusinessLogic/Services/SqlStatementSplitter.cs` splits SQL scripts for SQLite smoke tests.
+- `UI/Dialogs/` holds add/create database dialogs.
 - `UI/MainForm.cs` holds the WinForms screen.
+- `UI/Models/TableNodeInfo.cs` tracks which database/table a tree node represents.
 
 When you add another database later, make a new provider class or external provider DLL that implements the same basic operations: list tables, run SQL, load editable rows, save edits, import rows, and quote identifiers for that database.
+
+## Script smoke test
+
+You can smoke-test a SQLite-compatible script against a SQLite database:
+
+```powershell
+dotnet run -- --run-sqlite-script "output.sqlite.sql" "test.db"
+```
